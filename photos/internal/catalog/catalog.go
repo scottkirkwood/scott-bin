@@ -23,6 +23,7 @@ import (
 	"photos/internal/dates"
 	"photos/internal/exif"
 	"photos/internal/imghash"
+	"photos/internal/takeout"
 )
 
 // Item represents one scanned media file and its extracted metadata.
@@ -39,6 +40,8 @@ type Item struct {
 	Date        dates.Analysis
 	FP          imghash.Fingerprint
 	HasXMP      bool
+	HasTakeout  bool
+	Takeout     takeout.Meta
 	Width       int
 	Height      int
 	Orientation int
@@ -223,8 +226,18 @@ func processFile(id int, root, absPath string, now time.Time) *Item {
 	}
 	it.SHA256 = sum
 
+	if tm, ok := takeout.FindSidecar(absPath); ok {
+		it.HasTakeout = true
+		it.Takeout = tm
+	}
+
 	if kind == "video" {
 		it.Date = dates.Analyze(it.RelPath, time.Time{}, "", "", "", now)
+		if it.HasTakeout && !it.Takeout.TakenTime.IsZero() && (it.Date.DateSource == "none" || it.Date.DateSource == "path") {
+			it.Date.BestDate = it.Takeout.TakenTime
+			it.Date.DateSource = "takeout_json"
+			it.Date.Status = "ok"
+		}
 		return it
 	}
 
@@ -237,6 +250,11 @@ func processFile(id int, root, absPath string, now time.Time) *Item {
 
 	exifDate, exifSrc := meta.BestDate()
 	it.Date = dates.Analyze(it.RelPath, exifDate, exifSrc, meta.Make, meta.Model, now)
+	if it.HasTakeout && !it.Takeout.TakenTime.IsZero() && (it.Date.DateSource == "none" || it.Date.DateSource == "path") {
+		it.Date.BestDate = it.Takeout.TakenTime
+		it.Date.DateSource = "takeout_json"
+		it.Date.Status = "ok"
+	}
 
 	// Decode image for perceptual fingerprint.
 	img, err := decodeForFingerprint(absPath, ext, meta)

@@ -12,6 +12,8 @@ import (
 
 	"photos/internal/catalog"
 	"photos/internal/imghash"
+	"photos/internal/takeout"
+	"photos/internal/xmp"
 )
 
 // CatalogRow represents a row in catalog.tsv.
@@ -50,6 +52,7 @@ type OrganizeStats struct {
 	CopiedMasters int
 	CopiedEdits   int
 	CopiedXMPs    int
+	MergedXMPs    int
 	SkippedDupes  int
 	SkippedKnown  int
 	Collisions    int
@@ -236,10 +239,14 @@ func AddFromSource(opts AddOptions) (OrganizeStats, error) {
 	}
 
 	knownSHA := make(map[string]bool, len(existing))
+	knownPathBySHA := make(map[string]string, len(existing))
 	var knownDHashes []uint64
 	for _, r := range existing {
 		if r.SHA256 != "" {
 			knownSHA[r.SHA256] = true
+			if _, ok := knownPathBySHA[r.SHA256]; !ok {
+				knownPathBySHA[r.SHA256] = r.RelPath
+			}
 		}
 		if r.DHash != "" {
 			if v, err := strconv.ParseUint(r.DHash, 16, 64); err == nil {
@@ -265,12 +272,37 @@ func AddFromSource(opts AddOptions) (OrganizeStats, error) {
 	var newRows []CatalogRow
 	claimed := make(map[string]string)
 
+	mergeTakeoutXMP := func(dstMediaPath string, tm takeout.Meta) {
+		xm := takeoutToXMP(tm)
+		if xm.IsEmpty() {
+			return
+		}
+		if opts.DryRun {
+			stats.MergedXMPs++
+			return
+		}
+		changed, err := xmp.MergeFile(dstMediaPath+".xmp", xm)
+		if err != nil {
+			stats.Errors++
+			fmt.Fprintf(os.Stderr, "error merging xmp %s.xmp: %v\n", dstMediaPath, err)
+			return
+		}
+		if changed {
+			stats.MergedXMPs++
+		}
+	}
+
 	for _, g := range groups {
 		var masterRow *CatalogRow
 		for _, e := range g.Entries {
 			it := e.Item
 			if knownSHA[it.SHA256] {
 				stats.SkippedKnown++
+				if it.HasTakeout {
+					if rel, ok := knownPathBySHA[it.SHA256]; ok {
+						mergeTakeoutXMP(filepath.Join(opts.DestRoot, filepath.FromSlash(rel)), it.Takeout)
+					}
+				}
 				continue
 			}
 			switch e.Role {
@@ -305,6 +337,7 @@ func AddFromSource(opts AddOptions) (OrganizeStats, error) {
 			}
 			claimed[destRel] = r.SHA256
 			knownSHA[r.SHA256] = true
+			knownPathBySHA[r.SHA256] = destRel
 
 			srcPath := it.Path
 			dstPath := filepath.Join(opts.DestRoot, filepath.FromSlash(destRel))
@@ -325,6 +358,9 @@ func AddFromSource(opts AddOptions) (OrganizeStats, error) {
 						stats.MtimesSet++
 					}
 				}
+			}
+			if it.HasTakeout {
+				mergeTakeoutXMP(dstPath, it.Takeout)
 			}
 
 			if r.Role == catalog.RoleEdited || r.Role == catalog.RoleCrop {
@@ -461,8 +497,22 @@ func folderHint(relPath string) string {
 	return "unsorted"
 }
 
+func takeoutToXMP(tm takeout.Meta) xmp.Metadata {
+	xm := xmp.Metadata{
+		Tags:        tm.Tags(),
+		Description: tm.Description,
+		HasGPS:      tm.HasGPS,
+		Lat:         tm.Lat,
+		Lon:         tm.Lon,
+	}
+	if tm.Favorited {
+		xm.Rating = 5
+	}
+	return xm
+}
+
 func trustedExifTime(r CatalogRow) (time.Time, bool) {
-	if r.DateSource != "exif_original" && r.DateSource != "exif_digitized" {
+	if r.DateSource != "exif_original" && r.DateSource != "exif_digitized" && r.DateSource != "takeout_json" {
 		return time.Time{}, false
 	}
 	if r.DateStatus != "ok" && r.DateStatus != "exif_path_mismatch" {

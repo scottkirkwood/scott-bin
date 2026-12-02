@@ -10,7 +10,10 @@ import (
 
 	"photos/internal/catalog"
 	"photos/internal/db"
+	"photos/internal/immich"
+	"photos/internal/mcp"
 	"photos/internal/organize"
+	"photos/internal/triage"
 )
 
 func main() {
@@ -28,6 +31,21 @@ func main() {
 		case "add", "import":
 			runAdd(home, args[1:])
 			return
+		case "triage":
+			runTriage(home, args[1:])
+			return
+		case "immich-archive":
+			runImmichArchive(home, args[1:])
+			return
+		case "immich-albums":
+			runImmichAlbums(home, args[1:])
+			return
+		case "mcp":
+			runMCP(home, args[1:])
+			return
+		case "separate":
+			runSeparate(home, args[1:])
+			return
 		case "help", "-h", "--help":
 			printUsage()
 			return
@@ -43,9 +61,14 @@ func main() {
 
 func printUsage() {
 	fmt.Println(`Usage:
-  photos [scan] [flags]     Scan a directory for duplicates, edits, crops, and dates
-  photos organize [flags]   Build ~/Pictures/organized/ from catalog.tsv
-  photos add [flags]        Incrementally add new photos from another drive into ~/Pictures/organized/`)
+  photos [scan] [flags]          Scan a directory for duplicates, edits, crops, and dates
+  photos organize [flags]        Build ~/Pictures/organized/ from catalog.tsv
+  photos add [flags]             Incrementally add new photos from another drive into ~/Pictures/organized/
+  photos triage [flags]          Classify photos with local Ollama vision model & write AI|* XMP tags
+  photos immich-archive [flags]  Archive AI|Category|Info photos in Immich so they stay hidden from timeline
+  photos immich-albums [flags]   Create/populate Immich albums from XMP Album|* tags
+  photos mcp [flags]             Run stdio MCP server for searching the organized photo library
+  photos separate [flags]        Move screenshots (and optionally WhatsApp) out of ~/Pictures/organized/`)
 }
 
 func runScan(home string, args []string) {
@@ -196,12 +219,143 @@ func printOrganizeStats(s organize.OrganizeStats) {
 	fmt.Printf("  Copied masters/unique : %d\n", s.CopiedMasters)
 	fmt.Printf("  Copied edits/crops    : %d\n", s.CopiedEdits)
 	fmt.Printf("  Copied .xmp sidecars  : %d\n", s.CopiedXMPs)
+	fmt.Printf("  Takeout XMPs merged   : %d\n", s.MergedXMPs)
 	fmt.Printf("  Skipped exact dupes   : %d\n", s.SkippedDupes)
 	fmt.Printf("  Skipped already known : %d\n", s.SkippedKnown)
 	fmt.Printf("  Filename collisions   : %d\n", s.Collisions)
 	fmt.Printf("  EXIF mtimes applied   : %d\n", s.MtimesSet)
 	fmt.Printf("  Total copied size     : %.1f GB\n", float64(s.TotalBytes)/(1024*1024*1024))
 	fmt.Printf("  Errors                : %d\n", s.Errors)
+}
+
+func runTriage(home string, args []string) {
+	fs := flag.NewFlagSet("triage", flag.ExitOnError)
+	root := fs.String("root", filepath.Join(home, "Pictures", "organized"), "Root directory to triage")
+	outTSV := fs.String("out", "triage.tsv", "Resumable output TSV file")
+	ollamaURL := fs.String("ollama", "http://localhost:11434", "Ollama API base URL")
+	model := fs.String("model", "qwen2.5vl:7b", "Ollama vision model name")
+	limit := fs.Int("limit", 0, "Max photos to process in this run (0 = all)")
+	includeEdits := fs.Bool("edits", false, "Also triage edits/ subfolders")
+	writeXMP := fs.Bool("xmp", true, "Merge AI|* tags into .xmp sidecars")
+	autoRotate := fs.Bool("auto-rotate", true, "Losslessly rotate JPEGs in-place via EXIF Orientation when rotation is needed")
+	dryRun := fs.Bool("dry-run", false, "Print classifications without writing triage.tsv or .xmp")
+	fs.Parse(args)
+
+	stats, err := triage.Run(triage.Options{
+		Root:         expandHome(*root, home),
+		OutTSV:       *outTSV,
+		OllamaURL:    *ollamaURL,
+		Model:        *model,
+		Limit:        *limit,
+		IncludeEdits: *includeEdits,
+		DryRun:       *dryRun,
+		WriteXMP:     *writeXMP,
+		AutoRotate:   *autoRotate,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "triage failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Triage done: processed=%d skipped_done=%d delete=%d info=%d parking=%d rotate=%d rotated_in_place=%d highlights=%d errors=%d\n",
+		stats.Processed, stats.SkippedDone, stats.DeleteFlag, stats.InfoFlag, stats.ParkingFlag, stats.RotateFlag, stats.RotatedInPlace, stats.Highlights, stats.Errors)
+}
+
+func runImmichArchive(home string, args []string) {
+	fs := flag.NewFlagSet("immich-archive", flag.ExitOnError)
+	triageTSV := fs.String("triage", filepath.Join(home, "Pictures", "organized", "triage.tsv"), "Path to triage.tsv")
+	immichURL := fs.String("url", "http://localhost:2283", "Immich server URL")
+	apiKey := fs.String("key", os.Getenv("IMMICH_API_KEY"), "Immich API key (or set IMMICH_API_KEY)")
+	mountPrefix := fs.String("mount", "/mnt/organized", "Container mount path for organized library")
+	dryRun := fs.Bool("dry-run", false, "Preview without modifying Immich")
+	fs.Parse(args)
+
+	if *apiKey == "" {
+		fmt.Fprintln(os.Stderr, "error: --key (or IMMICH_API_KEY) is required")
+		os.Exit(1)
+	}
+	stats, err := immich.ArchiveInfoPhotos(immich.ArchiveOptions{
+		TriageTSV:   expandHome(*triageTSV, home),
+		ImmichURL:   *immichURL,
+		APIKey:      *apiKey,
+		MountPrefix: *mountPrefix,
+		DryRun:      *dryRun,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "immich-archive failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Immich archive done: info_paths=%d matched=%d already_archived=%d archived_now=%d not_found=%d errors=%d\n",
+		stats.InfoPaths, stats.MatchedAssets, stats.AlreadyArchived, stats.ArchivedNow, stats.NotFound, stats.Errors)
+}
+
+func runImmichAlbums(home string, args []string) {
+	fs := flag.NewFlagSet("immich-albums", flag.ExitOnError)
+	root := fs.String("root", filepath.Join(home, "Pictures", "organized"), "Organized library root")
+	immichURL := fs.String("url", "http://localhost:2283", "Immich server URL")
+	apiKey := fs.String("key", os.Getenv("IMMICH_API_KEY"), "Immich API key (or set IMMICH_API_KEY)")
+	mountPrefix := fs.String("mount", "/mnt/organized", "Container mount path for organized library")
+	dryRun := fs.Bool("dry-run", false, "Preview albums without calling Immich API")
+	fs.Parse(args)
+
+	if !*dryRun && *apiKey == "" {
+		fmt.Fprintln(os.Stderr, "error: --key (or IMMICH_API_KEY) is required unless --dry-run is set")
+		os.Exit(1)
+	}
+	stats, err := immich.SyncAlbums(immich.AlbumOptions{
+		OrganizedRoot: expandHome(*root, home),
+		ImmichURL:     *immichURL,
+		APIKey:        *apiKey,
+		MountPrefix:   *mountPrefix,
+		DryRun:        *dryRun,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "immich-albums failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Immich albums done: albums_found=%d created=%d queued=%d added=%d not_found=%d errors=%d\n",
+		stats.AlbumsFound, stats.AlbumsCreated, stats.AssetsQueued, stats.AssetsAdded, stats.NotFound, stats.Errors)
+}
+
+func runMCP(home string, args []string) {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	root := fs.String("root", filepath.Join(home, "Pictures", "organized"), "Organized photo library root containing catalog.tsv and triage.tsv")
+	fs.Parse(args)
+
+	if err := mcp.ServeStdio(expandHome(*root, home), os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runSeparate(home string, args []string) {
+	fs := flag.NewFlagSet("separate", flag.ExitOnError)
+	root := fs.String("root", filepath.Join(home, "Pictures", "organized"), "Organized photo library root")
+	screenshotsDir := fs.String("screenshots", filepath.Join(home, "Pictures", "screenshots"), "Destination for screenshots (empty to skip)")
+	whatsappDir := fs.String("whatsapp", "", "Optional destination for WhatsApp media (e.g. ~/Pictures/whatsapp)")
+	dryRun := fs.Bool("dry-run", false, "Preview moves without modifying files")
+	fs.Parse(args)
+
+	sDir := ""
+	if *screenshotsDir != "" {
+		sDir = expandHome(*screenshotsDir, home)
+	}
+	wDir := ""
+	if *whatsappDir != "" {
+		wDir = expandHome(*whatsappDir, home)
+	}
+
+	stats, err := organize.SeparateMedia(organize.SeparateOptions{
+		OrganizedRoot:  expandHome(*root, home),
+		ScreenshotsDir: sDir,
+		WhatsAppDir:    wDir,
+		DryRun:         *dryRun,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "separate failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Separate done (dry-run=%v): screenshots=%d whatsapp=%d xmps=%d errors=%d\n",
+		*dryRun, stats.MovedScreenshots, stats.MovedWhatsApp, stats.MovedXMPs, stats.Errors)
 }
 
 func expandHome(p, home string) string {
