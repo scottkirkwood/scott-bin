@@ -1,0 +1,13 @@
+[Unit]
+Description=Omron BP5360 Blood Pressure Sync Daemon
+After=bluetooth.target network.target
+
+[Service]
+Type=simple
+ExecStart=/home/scott/.local/bin/omron-sync
+Restart=always
+RestartSec=5
+User=scott
+
+[Install]
+WantedBy=multi-user.target
