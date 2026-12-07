@@ -1,0 +1,40 @@
+# Restic exclude patterns for nautica (/home/scott)
+
+# Large replaceable / downloaded directories
+/home/scott/Downloads
+/home/scott/go
+/home/scott/Android/Sdk
+/home/scott/snap
+/home/scott/FontBase
+/home/scott/.cache
+/home/scott/.ollama
+/home/scott/.muse-sounds-manager
+/home/scott/.gradle
+/home/scott/.npm
+/home/scott/.dropbox-dist
+/home/scott/.zcompdump*
+
+# Huge .local / Flatpak / Steam data
+/home/scott/.local/share/Steam
+/home/scott/.local/share/Trash
+/home/scott/.local/share/flatpak
+/home/scott/.local/share/tracker
+/home/scott/.var/*/cache
+/home/scott/.var/*/.local/share/Trash
+
+# Browser profiles & caches (Google Chrome syncs bookmarks/settings to your Google account)
+/home/scott/.config/google-chrome
+/home/scott/.config/costco_chrome_profile*
+/home/scott/.mozilla
+
+# Root-owned / live DB files unreadable by user scott
+/home/scott/wipefs
+/home/scott/services/media/immich/postgres
+
+# Git object history & logs (keeps .git/config with remote repo URLs, HEAD, and checked-out files)
+**/.git/objects
+**/.git/logs
+**/node_modules
+**/__pycache__
+**/build
+**/target

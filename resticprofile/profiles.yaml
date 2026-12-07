@@ -1,0 +1,59 @@
+# resticprofile configuration for nautica
+version: "1"
+
+global:
+  scheduler: systemd
+  systemd-unit-template: ""
+  default-command: snapshots
+
+default:
+  password-file: "/home/scott/.config/restic-password"
+  initialize: false
+  lock: "/tmp/resticprofile-{{ .Profile.Name }}.lock"
+  backup:
+    source:
+      - "/home/scott"
+    exclude-file:
+      - "/home/scott/20p/scott-bin/backup-excludes.txt"
+    exclude-caches: true
+    schedule-permission: user_logged_in
+    schedule-lock-wait: 1h
+  forget:
+    keep-daily: 7
+    keep-weekly: 4
+    keep-monthly: 6
+    prune: true
+    schedule-permission: user_logged_in
+
+local:
+  inherit: default
+  repository: "/mnt/local-backup/restic-repo"
+  backup:
+    schedule: "*-*-* 02:00:00"
+    run-after:
+      - "/home/scott/.local/bin/backup-report -profile local -repo /mnt/local-backup/restic-repo -schedule daily"
+    run-after-fail:
+      - "/home/scott/.local/bin/backup-report -profile local -repo /mnt/local-backup/restic-repo -schedule daily"
+  forget:
+    schedule: "Sun *-*-* 04:30:00"
+
+brasil-pi:
+  inherit: default
+  repository: "sftp:scott@100.101.227.109:/mnt/backup/restic-repo"
+  backup:
+    schedule: "*-*-* 03:30:00"
+    run-after:
+      - "/home/scott/.local/bin/backup-report -profile brasil-pi -repo sftp:scott@100.101.227.109:/mnt/backup/restic-repo -schedule daily"
+    run-after-fail:
+      - "/home/scott/.local/bin/backup-report -profile brasil-pi -repo sftp:scott@100.101.227.109:/mnt/backup/restic-repo -schedule daily"
+  forget:
+    schedule: "Sun *-*-* 05:30:00"
+
+1tb:
+  inherit: default
+  repository: "/media/scott/19edef4f-3a85-4af0-b420-00fc5748b671/restic-repo"
+  backup:
+    run-after:
+      - "/home/scott/.local/bin/backup-report -profile 1tb -repo /media/scott/19edef4f-3a85-4af0-b420-00fc5748b671/restic-repo -schedule manual"
+    run-after-fail:
+      - "/home/scott/.local/bin/backup-report -profile 1tb -repo /media/scott/19edef4f-3a85-4af0-b420-00fc5748b671/restic-repo -schedule manual"
