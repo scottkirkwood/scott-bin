@@ -2,6 +2,7 @@
 
 # Large replaceable / downloaded directories
 /home/scott/Downloads
+/home/scott/Videos/Movies
 /home/scott/go
 /home/scott/Android/Sdk
 /home/scott/snap
