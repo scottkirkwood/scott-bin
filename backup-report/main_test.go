@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,5 +60,75 @@ func TestPostReport(t *testing.T) {
 	}
 	if gotSecret != "secret-123" || got.Host != "nautica" || got.Profile != "local" {
 		t.Fatalf("unexpected server capture: secret=%q got=%+v", gotSecret, got)
+	}
+}
+
+func TestParseTopDirs(t *testing.T) {
+	input := `{"struct_type":"snapshot","short_id":"89946514"}
+{"struct_type":"node","type":"dir","path":"/home/scott/Pictures"}
+{"struct_type":"node","type":"file","path":"/home/scott/.bashrc","size":500}
+{"struct_type":"node","type":"file","path":"/home/scott/Pictures/a.jpg","size":2000}
+{"struct_type":"node","type":"file","path":"/home/scott/Pictures/b.jpg","size":3000}
+{"struct_type":"node","type":"file","path":"/home/scott/Videos/m.mkv","size":1000}
+`
+	stats, err := ParseTopDirs(strings.NewReader(input), "/home/scott", 10)
+	if err != nil {
+		t.Fatalf("ParseTopDirs failed: %v", err)
+	}
+	if len(stats) != 2 {
+		t.Fatalf("got %d dirs, want 2: %+v", len(stats), stats)
+	}
+	if stats[0].Name != "Pictures" || stats[0].Bytes != 5000 || stats[0].Files != 2 {
+		t.Errorf("stats[0] = %+v, want Pictures 5000/2", stats[0])
+	}
+	if stats[1].Name != "Videos" || stats[1].Bytes != 1000 || stats[1].Files != 1 {
+		t.Errorf("stats[1] = %+v, want Videos 1000/1", stats[1])
+	}
+}
+
+func TestParseResticprofileShow(t *testing.T) {
+	showOut := `
+profile local:
+    repository:              /mnt/local-backup/restic-repo
+
+    backup:
+        source:          /home/scott
+        exclude-file:    /home/scott/20p/scott-bin/backup-excludes.txt
+
+    forget:
+        keep-daily:    7
+        keep-weekly:   4
+        prune:         true
+
+schedule backup@local:
+    at:                   *-*-* 02:00:00
+`
+	cfg := ParseResticprofileShow(showOut, "local")
+	if cfg == nil {
+		t.Fatal("expected non-nil config")
+	}
+	if cfg.Source != "/home/scott" {
+		t.Errorf("Source = %q", cfg.Source)
+	}
+	if cfg.ScheduleExpr != "*-*-* 02:00:00" {
+		t.Errorf("ScheduleExpr = %q", cfg.ScheduleExpr)
+	}
+	if !strings.Contains(cfg.Retention, "keep-daily: 7") || !strings.Contains(cfg.Retention, "prune: true") {
+		t.Errorf("Retention = %q", cfg.Retention)
+	}
+}
+
+func TestExtractJournalError(t *testing.T) {
+	journal := `Starting resticprofile backup for profile brasil-pi
+2026/12/11 03:30:35 profile 'brasil-pi': starting 'backup'
+subprocess ssh: ssh: connect to host 100.101.227.109 port 22: Connection timed out
+Fatal: unable to open repository at sftp:scott@100.101.227.109:/mnt/backup/restic-repo
+`
+	got := ExtractJournalError(journal, "backup on profile 'brasil-pi': exit status 1")
+	if !strings.Contains(got, "Connection timed out") || !strings.Contains(got, "Fatal: unable to open repository") {
+		t.Errorf("unexpected error summary:\n%s", got)
+	}
+	if strings.Contains(got, "Starting resticprofile") {
+		t.Errorf("should strip systemd boilerplate:\n%s", got)
 	}
 }

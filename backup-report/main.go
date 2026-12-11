@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,34 +19,61 @@ import (
 
 const defaultEndpoint = "https://www.forusers.com/api/backups"
 
+type DirStat struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+	Files int    `json:"files"`
+}
+
+type ProfileConfig struct {
+	Source          string   `json:"source,omitempty"`
+	ExcludeFile     string   `json:"exclude_file,omitempty"`
+	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
+	ScheduleExpr    string   `json:"schedule_expr,omitempty"`
+	Retention       string   `json:"retention,omitempty"`
+}
+
 type BackupReport struct {
-	Host           string    `json:"host"`
-	Profile        string    `json:"profile"`
-	Repo           string    `json:"repo"`
-	Status         string    `json:"status"`
-	SnapshotID     string    `json:"snapshot_id,omitempty"`
-	SnapshotTime   time.Time `json:"snapshot_time,omitempty"`
-	ReportedAt     time.Time `json:"reported_at"`
-	FilesTotal     int       `json:"files_total,omitempty"`
-	TotalBytes     int64     `json:"total_bytes,omitempty"`
-	RepoBytes      int64     `json:"repo_bytes,omitempty"`
-	DiskFreeBytes  int64     `json:"disk_free_bytes,omitempty"`
-	DiskTotalBytes int64     `json:"disk_total_bytes,omitempty"`
-	Schedule       string    `json:"schedule"`
-	Error          string    `json:"error,omitempty"`
+	Host             string         `json:"host"`
+	Profile          string         `json:"profile"`
+	Repo             string         `json:"repo"`
+	Status           string         `json:"status"`
+	SnapshotID       string         `json:"snapshot_id,omitempty"`
+	SnapshotTime     time.Time      `json:"snapshot_time,omitempty"`
+	ReportedAt       time.Time      `json:"reported_at"`
+	DurationSec      float64        `json:"duration_sec,omitempty"`
+	FilesTotal       int            `json:"files_total,omitempty"`
+	FilesNew         int            `json:"files_new,omitempty"`
+	FilesChanged     int            `json:"files_changed,omitempty"`
+	FilesUnmodified  int            `json:"files_unmodified,omitempty"`
+	TotalBytes       int64          `json:"total_bytes,omitempty"`
+	AddedBytes       int64          `json:"added_bytes,omitempty"`
+	AddedPackedBytes int64          `json:"added_packed_bytes,omitempty"`
+	RepoBytes        int64          `json:"repo_bytes,omitempty"`
+	DiskFreeBytes    int64          `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes   int64          `json:"disk_total_bytes,omitempty"`
+	Schedule         string         `json:"schedule"`
+	Config           *ProfileConfig `json:"config,omitempty"`
+	TopDirs          []DirStat      `json:"top_dirs,omitempty"`
+	Error            string         `json:"error,omitempty"`
 }
 
 type resticSnapshotSummary struct {
-	FilesNew            int   `json:"files_new"`
-	FilesChanged        int   `json:"files_changed"`
-	FilesUnmodified     int   `json:"files_unmodified"`
-	TotalBytesProcessed int64 `json:"total_bytes_processed"`
+	BackupStart         time.Time `json:"backup_start"`
+	BackupEnd           time.Time `json:"backup_end"`
+	FilesNew            int       `json:"files_new"`
+	FilesChanged        int       `json:"files_changed"`
+	FilesUnmodified     int       `json:"files_unmodified"`
+	DataAdded           int64     `json:"data_added"`
+	DataAddedPacked     int64     `json:"data_added_packed"`
+	TotalBytesProcessed int64     `json:"total_bytes_processed"`
 }
 
 type resticSnapshot struct {
 	ShortID string                 `json:"short_id"`
 	ID      string                 `json:"id"`
 	Time    time.Time              `json:"time"`
+	Paths   []string               `json:"paths"`
 	Summary *resticSnapshotSummary `json:"summary"`
 }
 
@@ -189,7 +218,7 @@ func main() {
 
 	if *errMsg != "" {
 		rep.Status = "error"
-		rep.Error = *errMsg
+		rep.Error = enrichErrorWithJournal(*profile, *errMsg)
 	} else {
 		snapOut, err := exec.Command("restic", "-r", *repo, "--password-file", *passFile,
 			"snapshots", "--latest", "1", "--json").Output()
@@ -203,10 +232,29 @@ func main() {
 			rep.SnapshotID = snap.ShortID
 			rep.SnapshotTime = snap.Time
 			if snap.Summary != nil {
+				rep.FilesNew = snap.Summary.FilesNew
+				rep.FilesChanged = snap.Summary.FilesChanged
+				rep.FilesUnmodified = snap.Summary.FilesUnmodified
 				rep.FilesTotal = snap.Summary.FilesNew + snap.Summary.FilesChanged + snap.Summary.FilesUnmodified
 				rep.TotalBytes = snap.Summary.TotalBytesProcessed
+				rep.AddedBytes = snap.Summary.DataAdded
+				rep.AddedPackedBytes = snap.Summary.DataAddedPacked
+				if !snap.Summary.BackupStart.IsZero() && snap.Summary.BackupEnd.After(snap.Summary.BackupStart) {
+					rep.DurationSec = snap.Summary.BackupEnd.Sub(snap.Summary.BackupStart).Seconds()
+				}
+			}
+			rootPath := "/home/scott"
+			if len(snap.Paths) > 0 && snap.Paths[0] != "" {
+				rootPath = snap.Paths[0]
+			}
+			if dirs, err := queryTopDirs(*repo, *passFile, snap.ShortID, rootPath, 10); err == nil && len(dirs) > 0 {
+				rep.TopDirs = dirs
 			}
 		}
+	}
+
+	if cfg := queryProfileConfig(*profile); cfg != nil {
+		rep.Config = cfg
 	}
 
 	if total, used, free, err := queryDiskSpace(*repo); err == nil {
@@ -232,4 +280,198 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("Reported %s/%s (%s) to %s\n", rep.Host, rep.Profile, rep.Status, *endpoint)
+}
+
+// ParseTopDirs aggregates file sizes and counts by top-level entry under rootPath from `restic ls --json`.
+func ParseTopDirs(r io.Reader, rootPath string, limit int) ([]DirStat, error) {
+	prefix := strings.TrimRight(rootPath, "/") + "/"
+	type agg struct {
+		bytes int64
+		files int
+	}
+	byName := make(map[string]*agg)
+
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var node struct {
+			StructType string `json:"struct_type"`
+			Type       string `json:"type"`
+			Path       string `json:"path"`
+			Size       int64  `json:"size"`
+		}
+		if err := json.Unmarshal(line, &node); err != nil {
+			continue
+		}
+		if node.StructType != "node" || node.Type != "file" || !strings.HasPrefix(node.Path, prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(node.Path, prefix)
+		top, _, hasSlash := strings.Cut(rel, "/")
+		if !hasSlash || top == "" {
+			continue
+		}
+		a := byName[top]
+		if a == nil {
+			a = &agg{}
+			byName[top] = a
+		}
+		a.bytes += node.Size
+		a.files++
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+
+	stats := make([]DirStat, 0, len(byName))
+	for name, a := range byName {
+		stats = append(stats, DirStat{Name: name, Bytes: a.bytes, Files: a.files})
+	}
+	sort.Slice(stats, func(i, j int) bool {
+		return stats[i].Bytes > stats[j].Bytes
+	})
+	if limit > 0 && len(stats) > limit {
+		stats = stats[:limit]
+	}
+	return stats, nil
+}
+
+func queryTopDirs(repo, passFile, snapID, rootPath string, limit int) ([]DirStat, error) {
+	cmd := exec.Command("restic", "-r", repo, "--password-file", passFile, "ls", snapID, "--json")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	stats, parseErr := ParseTopDirs(stdout, rootPath, limit)
+	waitErr := cmd.Wait()
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	return stats, nil
+}
+
+// ParseResticrofileShow extracts source, exclude file, schedule, and retention from `resticprofile -n <profile> show`.
+func ParseResticprofileShow(output, profile string) *ProfileConfig {
+	cfg := &ProfileConfig{}
+	var section string
+	var retParts []string
+	backupHeader := "schedule backup@" + profile + ":"
+
+	for _, raw := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(raw, " ") && strings.HasSuffix(trimmed, ":") {
+			section = trimmed
+			continue
+		}
+		if strings.HasPrefix(raw, "    ") && !strings.HasPrefix(raw, "        ") && strings.HasSuffix(trimmed, ":") {
+			section = trimmed
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		switch {
+		case section == "backup:" && k == "source":
+			cfg.Source = v
+		case section == "backup:" && k == "exclude-file":
+			cfg.ExcludeFile = v
+		case section == backupHeader && k == "at":
+			cfg.ScheduleExpr = v
+		case (section == "retention:" || section == "forget:") && (strings.HasPrefix(k, "keep-") || k == "prune"):
+			retParts = append(retParts, fmt.Sprintf("%s: %s", k, v))
+		}
+	}
+	if len(retParts) > 0 {
+		cfg.Retention = strings.Join(retParts, ", ")
+	}
+	if cfg.Source == "" && cfg.ScheduleExpr == "" && cfg.Retention == "" {
+		return nil
+	}
+	if cfg.ExcludeFile != "" {
+		cfg.ExcludePatterns = readExcludePatterns(cfg.ExcludeFile)
+	}
+	return cfg
+}
+
+func readExcludePatterns(path string) []string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, raw := range strings.Split(string(b), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// ExtractJournalError pulls the relevant error lines from recent journalctl output for a failed backup.
+func ExtractJournalError(journalOut, baseErr string) string {
+	var kept []string
+	for _, raw := range strings.Split(journalOut, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" ||
+			strings.HasPrefix(line, "Starting ") ||
+			strings.HasPrefix(line, "Started ") ||
+			strings.HasPrefix(line, "Reported ") ||
+			strings.Contains(line, "starting 'backup'") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if len(kept) == 0 {
+		return baseErr
+	}
+	if len(kept) > 8 {
+		kept = kept[len(kept)-8:]
+	}
+	combined := baseErr + "\n" + strings.Join(kept, "\n")
+	if len(combined) > 1500 {
+		combined = combined[:1500] + "..."
+	}
+	return combined
+}
+
+func enrichErrorWithJournal(profile, baseErr string) string {
+	unit := "resticprofile-backup@profile-" + profile + ".service"
+	out, err := exec.Command("journalctl", "--user", "-u", unit, "--since", "-10m", "-n", "15", "--no-pager", "-o", "cat").Output()
+	if err != nil {
+		return baseErr
+	}
+	return ExtractJournalError(string(out), baseErr)
+}
+
+func queryProfileConfig(profile string) *ProfileConfig {
+	bin := "resticprofile"
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".local", "bin", "resticprofile")
+		if _, err := os.Stat(cand); err == nil {
+			bin = cand
+		}
+	}
+	out, err := exec.Command(bin, "-n", profile, "show").Output()
+	if err != nil {
+		return nil
+	}
+	return ParseResticprofileShow(string(out), profile)
 }
