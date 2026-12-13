@@ -61,6 +61,8 @@ type config struct {
 	yes        bool
 	skipSys    bool
 	skipGit    bool
+	skipTools  bool
+	includeFW  bool
 	githubOnly bool
 	allowDirty bool
 	maxDepth   int
@@ -80,6 +82,8 @@ func main() {
 	flag.BoolVar(&cfg.yes, "y", false, "pass -y to apt upgrade and flatpak update")
 	flag.BoolVar(&cfg.skipSys, "skip-sys", false, "skip apt, flatpak, and snap updates")
 	flag.BoolVar(&cfg.skipGit, "skip-git", false, "skip pulling git repositories")
+	flag.BoolVar(&cfg.skipTools, "skip-tools", false, "skip gcloud and nvim plugin updates")
+	flag.BoolVar(&cfg.includeFW, "fw", false, "include fwupdmgr firmware updates")
 	flag.BoolVar(&cfg.githubOnly, "github-only", false, "only pull repositories with a github.com remote")
 	flag.BoolVar(&cfg.allowDirty, "allow-dirty", false, "attempt git pull --ff-only even if working tree has uncommitted changes")
 	flag.IntVar(&cfg.maxDepth, "max-depth", 4, "maximum directory depth under -root to search for .git")
@@ -88,6 +92,13 @@ func main() {
 	if !cfg.skipSys {
 		if err := runSystemUpdates(cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "system update failed: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	if !cfg.skipTools {
+		if err := runToolUpdates(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "tool update failed: %v\n", err)
 			os.Exit(1)
 		}
 	}
@@ -101,32 +112,40 @@ func main() {
 }
 
 func runSystemUpdates(cfg config) error {
-	steps := []struct {
-		bin  string
-		args []string
-	}{
-		{"apt", []string{"apt", "update"}},
-		{"apt", aptUpgradeArgs(cfg.yes)},
-		{"flatpak", flatpakArgs(cfg.yes)},
-		{"snap", []string{"snap", "refresh"}},
+	type sysStep struct {
+		bin           string
+		args          []string
+		okExitCodeTwo bool
+	}
+	steps := []sysStep{
+		{"apt", []string{"apt", "update"}, false},
+		{"apt", aptUpgradeArgs(cfg.yes), false},
+		{"flatpak", flatpakArgs(cfg.yes), false},
+		{"snap", []string{"snap", "refresh"}, false},
+	}
+	if cfg.includeFW {
+		steps = append(steps,
+			sysStep{"fwupdmgr", []string{"fwupdmgr", "refresh"}, true},
+			sysStep{"fwupdmgr", fwupdmgrUpdateArgs(cfg.yes), true},
+		)
 	}
 
-	var active [][]string
+	var active []sysStep
 	for _, s := range steps {
 		if _, err := exec.LookPath(s.bin); err != nil {
 			continue
 		}
-		active = append(active, s.args)
+		active = append(active, s)
 	}
 	if len(active) == 0 {
 		return nil
 	}
 
 	c := newPalette()
-	fmt.Printf("%s=== System Package Updates ===%s\n", c.bold+c.cyan, c.reset)
+	fmt.Printf("%s=== System & Firmware Updates ===%s\n", c.bold+c.cyan, c.reset)
 	if cfg.dryRun {
-		for _, args := range active {
-			fmt.Printf("  %s[dry-run]%s sudo %s\n", c.cyan, c.reset, strings.Join(args, " "))
+		for _, s := range active {
+			fmt.Printf("  %s[dry-run]%s sudo %s\n", c.cyan, c.reset, strings.Join(s.args, " "))
 		}
 		return nil
 	}
@@ -140,17 +159,70 @@ func runSystemUpdates(cfg config) error {
 		return fmt.Errorf("sudo authentication failed: %w", err)
 	}
 
-	for _, args := range active {
-		fmt.Printf("\n%s--> sudo %s%s\n", c.bold+c.cyan, strings.Join(args, " "), c.reset)
-		cmd := exec.Command("sudo", args...)
+	for _, s := range active {
+		fmt.Printf("\n%s--> sudo %s%s\n", c.bold+c.cyan, strings.Join(s.args, " "), c.reset)
+		cmd := exec.Command("sudo", s.args...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("sudo %s: %w", strings.Join(args, " "), err)
+			if exitErr, ok := err.(*exec.ExitError); ok && s.okExitCodeTwo && exitErr.ExitCode() == 2 {
+				continue
+			}
+			return fmt.Errorf("sudo %s: %w", strings.Join(s.args, " "), err)
 		}
 	}
 	return nil
+}
+
+func runToolUpdates(cfg config) error {
+	type toolStep struct {
+		bin  string
+		args []string
+	}
+	var candidates []toolStep
+	if cfg.yes {
+		candidates = append(candidates, toolStep{"gcloud", []string{"components", "update", "--quiet"}})
+	} else {
+		candidates = append(candidates, toolStep{"gcloud", []string{"components", "update"}})
+	}
+	candidates = append(candidates, toolStep{"nvim", []string{"--headless", "+Lazy! sync", "+qa"}})
+
+	var active []toolStep
+	for _, s := range candidates {
+		if _, err := exec.LookPath(s.bin); err != nil {
+			continue
+		}
+		active = append(active, s)
+	}
+	if len(active) == 0 {
+		return nil
+	}
+
+	c := newPalette()
+	fmt.Printf("\n%s=== Tool & Editor Updates ===%s\n", c.bold+c.cyan, c.reset)
+	for _, s := range active {
+		if cfg.dryRun {
+			fmt.Printf("  %s[dry-run]%s %s %s\n", c.cyan, c.reset, s.bin, strings.Join(s.args, " "))
+			continue
+		}
+		fmt.Printf("\n%s--> %s %s%s\n", c.bold+c.cyan, s.bin, strings.Join(s.args, " "), c.reset)
+		cmd := exec.Command(s.bin, s.args...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s %s: %w", s.bin, strings.Join(s.args, " "), err)
+		}
+	}
+	return nil
+}
+
+func fwupdmgrUpdateArgs(yes bool) []string {
+	if yes {
+		return []string{"fwupdmgr", "update", "-y"}
+	}
+	return []string{"fwupdmgr", "update"}
 }
 
 func aptUpgradeArgs(yes bool) []string {
