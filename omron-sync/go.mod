@@ -1,8 +1,7 @@
 module omron-sync
 
-go 1.26.4
+go 1.26.0
 
-require (
-	github.com/godbus/dbus/v5 v5.2.4 // indirect
-	golang.org/x/sys v0.27.0 // indirect
-)
+require github.com/godbus/dbus/v5 v5.2.4
+
+require golang.org/x/sys v0.51.0 // indirect

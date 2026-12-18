@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"photos/internal/catalog"
 	"photos/internal/db"
@@ -14,6 +19,7 @@ import (
 	"photos/internal/mcp"
 	"photos/internal/organize"
 	"photos/internal/triage"
+	"photos/internal/ui"
 )
 
 func main() {
@@ -46,6 +52,12 @@ func main() {
 		case "separate":
 			runSeparate(home, args[1:])
 			return
+		case "ui", "view":
+			runUI(home, args[1:], false)
+			return
+		case "serve", "daemon":
+			runUI(home, args[1:], true)
+			return
 		case "help", "-h", "--help":
 			printUsage()
 			return
@@ -68,7 +80,9 @@ func printUsage() {
   photos immich-archive [flags]  Archive AI|Category|Info photos in Immich so they stay hidden from timeline
   photos immich-albums [flags]   Create/populate Immich albums from XMP Album|* tags
   photos mcp [flags]             Run stdio MCP server for searching the organized photo library
-  photos separate [flags]        Move screenshots (and optionally WhatsApp) out of ~/Pictures/organized/`)
+  photos separate [flags]        Move screenshots (and optionally WhatsApp) out of ~/Pictures/organized/
+  photos ui [flags]              Open photo viewer/editor UI (reuses running background server if up)
+  photos serve [flags]           Run photo UI server continuously in the background (default 127.0.0.1:8787)`)
 }
 
 func runScan(home string, args []string) {
@@ -356,6 +370,62 @@ func runSeparate(home string, args []string) {
 	}
 	fmt.Printf("Separate done (dry-run=%v): screenshots=%d whatsapp=%d xmps=%d errors=%d\n",
 		*dryRun, stats.MovedScreenshots, stats.MovedWhatsApp, stats.MovedXMPs, stats.Errors)
+}
+
+func runUI(home string, args []string, daemonMode bool) {
+	cmdName := "ui"
+	if daemonMode {
+		cmdName = "serve"
+	}
+	fs := flag.NewFlagSet(cmdName, flag.ExitOnError)
+	root := fs.String("root", filepath.Join(home, "Pictures", "organized"), "Photo library root directory")
+	originals := fs.String("originals", filepath.Join(home, "Pictures", "originals"), "Directory to stash untouched originals before lossy edits")
+	trash := fs.String("trash", filepath.Join(home, "Pictures", "trash"), "Directory to stash trashed photos (x to delete, u to undo)")
+	cacheDir := fs.String("cache", filepath.Join(home, ".cache", "photos-ui"), "Disk cache directory for thumbnails and index")
+	addr := fs.String("addr", "127.0.0.1:8787", "Local listen address")
+	noOpen := fs.Bool("no-open", daemonMode, "Do not auto-launch local chromeless browser window")
+	persist := fs.Bool("persist", daemonMode, "Keep local server running after the app window is closed")
+	fs.Parse(args)
+
+	if !daemonMode && *addr != "" && !strings.HasSuffix(*addr, ":0") {
+		url := "http://" + *addr
+		if isUIHealthOK(url) {
+			fmt.Printf("Photos UI server already running at %s\n", url)
+			if !*noOpen {
+				if err := ui.LaunchAppWindow(url); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: could not launch app window (%v); open %s manually\n", err, url)
+				}
+			}
+			return
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := ui.NewServer(ui.Options{
+		LibraryRoot:   expandHome(*root, home),
+		OriginalsRoot: expandHome(*originals, home),
+		TrashRoot:     expandHome(*trash, home),
+		CacheDir:      expandHome(*cacheDir, home),
+		Addr:          *addr,
+		NoOpen:        *noOpen,
+		Persist:       *persist,
+	})
+	if err := srv.Run(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "photos %s error: %v\n", cmdName, err)
+		os.Exit(1)
+	}
+}
+
+func isUIHealthOK(baseURL string) bool {
+	client := &http.Client{Timeout: 300 * time.Millisecond}
+	resp, err := client.Get(strings.TrimRight(baseURL, "/") + "/api/health")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func expandHome(p, home string) string {

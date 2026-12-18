@@ -1,0 +1,12 @@
+[Unit]
+Description=Photos Local UI Background Server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/photos serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

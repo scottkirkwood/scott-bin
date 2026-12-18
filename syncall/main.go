@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -62,6 +65,7 @@ type config struct {
 	skipSys    bool
 	skipGit    bool
 	skipTools  bool
+	skipGoMod  bool
 	includeFW  bool
 	githubOnly bool
 	allowDirty bool
@@ -83,6 +87,7 @@ func main() {
 	flag.BoolVar(&cfg.skipSys, "skip-sys", false, "skip apt, flatpak, and snap updates")
 	flag.BoolVar(&cfg.skipGit, "skip-git", false, "skip pulling git repositories")
 	flag.BoolVar(&cfg.skipTools, "skip-tools", false, "skip gcloud and nvim plugin updates")
+	flag.BoolVar(&cfg.skipGoMod, "skip-gomod", false, "skip checking go.mod files for stale Go versions")
 	flag.BoolVar(&cfg.includeFW, "fw", false, "include fwupdmgr firmware updates")
 	flag.BoolVar(&cfg.githubOnly, "github-only", false, "only pull repositories with a github.com remote")
 	flag.BoolVar(&cfg.allowDirty, "allow-dirty", false, "attempt git pull --ff-only even if working tree has uncommitted changes")
@@ -307,8 +312,20 @@ func runGitUpdates(cfg config) error {
 		return nil
 	}
 
-	var updated, skipped, failed int
+	var updated, skipped, failed, staleMods int
 	var errMsgs []string
+	goMajor, goMinor := detectLocalGoVersion()
+
+	printStaleMods := func(repo string) {
+		if cfg.skipGoMod || goMajor == 0 || !isOwnRepo(repo) {
+			return
+		}
+		warnings := checkRepoGoMods(repo, goMajor, goMinor)
+		for _, w := range warnings {
+			fmt.Printf("    %s[stale]%s   %s\n", c.yellow, c.reset, w)
+			staleMods++
+		}
+	}
 
 	for _, repo := range repos {
 		if cfg.githubOnly && !hasGitHubRemote(repo) {
@@ -318,6 +335,7 @@ func runGitUpdates(cfg config) error {
 		if !ok {
 			fmt.Printf("  %s[skip]%s    %-42s %s(no upstream branch)%s\n", c.yellow, c.reset, shortenHome(repo, cfg.root), c.dim, c.reset)
 			skipped++
+			printStaleMods(repo)
 			continue
 		}
 		dirty, err := gitIsDirty(repo)
@@ -330,11 +348,13 @@ func runGitUpdates(cfg config) error {
 		if dirty && !cfg.allowDirty {
 			fmt.Printf("  %s[skip]%s    %-42s %s(uncommitted changes)%s\n", c.yellow, c.reset, shortenHome(repo, cfg.root), c.dim, c.reset)
 			skipped++
+			printStaleMods(repo)
 			continue
 		}
 
 		if cfg.dryRun {
 			fmt.Printf("  %s[dry-run]%s %-42s %s(git pull --ff-only from %s)%s\n", c.cyan, c.reset, shortenHome(repo, cfg.root), c.dim, upstream, c.reset)
+			printStaleMods(repo)
 			continue
 		}
 
@@ -343,15 +363,21 @@ func runGitUpdates(cfg config) error {
 			fmt.Printf("  %s[fail]%s    %-42s %s(%v)%s\n", c.red, c.reset, shortenHome(repo, cfg.root), c.red, err, c.reset)
 			failed++
 			errMsgs = append(errMsgs, fmt.Sprintf("%s: %v", repo, err))
+			printStaleMods(repo)
 			continue
 		}
 		summary := summarizePullOutput(out)
 		fmt.Printf("  %s[ok]%s      %-42s %s(%s)%s\n", c.green, c.reset, shortenHome(repo, cfg.root), c.dim, summary, c.reset)
 		updated++
+		printStaleMods(repo)
 	}
 
-	fmt.Printf("\n%sGit summary:%s %s%d ok%s, %s%d skipped%s, %s%d failed%s\n",
-		c.bold, c.reset, c.green, updated, c.reset, c.yellow, skipped, c.reset, c.red, failed, c.reset)
+	staleSuffix := ""
+	if staleMods > 0 {
+		staleSuffix = fmt.Sprintf(", %s%d stale go.mod%s", c.yellow, staleMods, c.reset)
+	}
+	fmt.Printf("\n%sGit summary:%s %s%d ok%s, %s%d skipped%s, %s%d failed%s%s\n",
+		c.bold, c.reset, c.green, updated, c.reset, c.yellow, skipped, c.reset, c.red, failed, c.reset, staleSuffix)
 	if len(errMsgs) > 0 {
 		return fmt.Errorf("%d repo(s) failed:\n  %s", len(errMsgs), strings.Join(errMsgs, "\n  "))
 	}
@@ -409,4 +435,176 @@ func shortenHome(path, root string) string {
 		return "~/" + strings.TrimPrefix(path, prefix)
 	}
 	return path
+}
+
+var (
+	goVersionRx     = regexp.MustCompile(`go(\d+)\.(\d+)`)
+	goModLineRx     = regexp.MustCompile(`(?m)^go\s+((\d+)\.(\d+)(?:\.\d+)?)\s*$`)
+	toolchainLineRx = regexp.MustCompile(`(?m)^toolchain\s+go((\d+)\.(\d+)(?:\.\d+)?)\s*$`)
+	appEngineGoRx   = regexp.MustCompile(`(?m)^\s*runtime:\s*go1(\d+)\s*$`)
+)
+
+func parseGoVersionString(s string) (major, minor int, ok bool) {
+	m := goVersionRx.FindStringSubmatch(s)
+	if len(m) != 3 {
+		return 0, 0, false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return maj, min, true
+}
+
+func detectLocalGoVersion() (major, minor int) {
+	if out, err := exec.Command("go", "env", "GOVERSION").Output(); err == nil {
+		if maj, min, ok := parseGoVersionString(strings.TrimSpace(string(out))); ok {
+			return maj, min
+		}
+	}
+	if maj, min, ok := parseGoVersionString(runtime.Version()); ok {
+		return maj, min
+	}
+	return 0, 0
+}
+
+// isOwnRepo returns true for local-only repos (no remotes) or repos whose remote mentions scottkirkwood or forusers.
+func isOwnRepo(repo string) bool {
+	out, err := exec.Command("git", "-C", repo, "remote", "-v").Output()
+	if err != nil {
+		return false
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(string(out)))
+	if trimmed == "" {
+		return true
+	}
+	return strings.Contains(trimmed, "scottkirkwood") || strings.Contains(trimmed, "forusers")
+}
+
+// checkRepoGoMods inspects go.mod files within a repository (up to depth 3) and reports stale versions or untidy indirect-only requires.
+func checkRepoGoMods(repo string, localMajor, localMinor int) []string {
+	appEngineMinor := 0
+	if appYAML, err := os.ReadFile(filepath.Join(repo, "app.yaml")); err == nil {
+		if m := appEngineGoRx.FindSubmatch(appYAML); len(m) == 2 {
+			if v, err := strconv.Atoi(string(m[1])); err == nil {
+				appEngineMinor = v
+			}
+		}
+	}
+
+	var modFiles []string
+	_ = filepath.WalkDir(repo, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path == repo {
+				return nil
+			}
+			name := d.Name()
+			if name == ".git" || name == "vendor" || skipDirNames[name] {
+				return filepath.SkipDir
+			}
+			rel, err := filepath.Rel(repo, path)
+			if err != nil || len(strings.Split(rel, string(filepath.Separator))) > 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "go.mod" {
+			modFiles = append(modFiles, path)
+		}
+		return nil
+	})
+	sort.Strings(modFiles)
+
+	var warnings []string
+	minSupportedMinor := localMinor - 1
+	if minSupportedMinor < 0 {
+		minSupportedMinor = 0
+	}
+
+	if appEngineMinor > 0 && localMajor == 1 && appEngineMinor < minSupportedMinor {
+		warnings = append(warnings, fmt.Sprintf("app.yaml: runtime go1%d is behind supported Go >= 1.%d", appEngineMinor, minSupportedMinor))
+	}
+
+	for _, modPath := range modFiles {
+		data, err := os.ReadFile(modPath)
+		if err != nil {
+			continue
+		}
+		relMod, err := filepath.Rel(repo, modPath)
+		if err != nil {
+			relMod = "go.mod"
+		}
+		content := string(data)
+
+		m := goModLineRx.FindStringSubmatch(content)
+		if len(m) != 4 {
+			warnings = append(warnings, fmt.Sprintf("%s: missing 'go' version directive", relMod))
+			continue
+		}
+		verStr := m[1]
+		modMaj, _ := strconv.Atoi(m[2])
+		modMin, _ := strconv.Atoi(m[3])
+
+		if appEngineMinor > 0 && modMaj == 1 {
+			if modMin > appEngineMinor {
+				warnings = append(warnings, fmt.Sprintf("%s: go %s exceeds app.yaml runtime go1%d", relMod, verStr, appEngineMinor))
+			} else if modMin < appEngineMinor {
+				warnings = append(warnings, fmt.Sprintf("%s: go %s is behind app.yaml runtime go1%d", relMod, verStr, appEngineMinor))
+			}
+		} else if modMaj < localMajor || (modMaj == localMajor && modMin < minSupportedMinor) {
+			warnings = append(warnings, fmt.Sprintf("%s: go %s is stale (local go%d.%d; update to >= %d.%d)", relMod, verStr, localMajor, localMinor, localMajor, minSupportedMinor))
+		}
+
+		if tm := toolchainLineRx.FindStringSubmatch(content); len(tm) == 4 {
+			tcStr := tm[1]
+			tcMaj, _ := strconv.Atoi(tm[2])
+			tcMin, _ := strconv.Atoi(tm[3])
+			if tcMaj < localMajor || (tcMaj == localMajor && tcMin < minSupportedMinor) {
+				warnings = append(warnings, fmt.Sprintf("%s: stale toolchain go%s (local go%d.%d)", relMod, tcStr, localMajor, localMinor))
+			}
+		}
+
+		if hasOnlyIndirectRequires(content) {
+			warnings = append(warnings, fmt.Sprintf("%s: all required modules are '// indirect' (run 'go mod tidy')", relMod))
+		}
+	}
+	return warnings
+}
+
+func hasOnlyIndirectRequires(modContent string) bool {
+	inBlock := false
+	totalReq := 0
+	directReq := 0
+	for _, rawLine := range strings.Split(modContent, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.HasPrefix(line, "require (") || line == "require(" {
+			inBlock = true
+			continue
+		}
+		if inBlock {
+			if line == ")" {
+				inBlock = false
+				continue
+			}
+			totalReq++
+			if !strings.Contains(line, "// indirect") {
+				directReq++
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "require ") {
+			totalReq++
+			if !strings.Contains(line, "// indirect") {
+				directReq++
+			}
+		}
+	}
+	return totalReq > 0 && directReq == 0
 }
